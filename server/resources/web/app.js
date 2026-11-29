@@ -113,6 +113,9 @@
         results: { meetingId: null, sessionType: "race", token: 0, detail: false },
         unauthorized: false,
     };
+    // The first render belongs to applyRoute(): it resolves the season after
+    // /api/v1/seasons. Theme setup must not render a season-less page first.
+    let appBooted = false;
 
     /* ---------- session ---------- */
 
@@ -569,6 +572,7 @@
             document.documentElement.dataset.theme = theme;
             el("theme-color-meta").setAttribute("content", theme === "dark" ? "#0e0e10" : "#f2f3f5");
             syncLogoTheme(theme);
+            if (!appBooted) return;
             if (state.view === "standings") renderStandingsPage();
             if (RACING_VIEWS.includes(state.view)) renderDriverPages();
         };
@@ -1954,6 +1958,8 @@
 
     function renderDriverPages() {
         if (!RACING_VIEWS.includes(state.view)) return;
+        // Never build data URLs from an unset season (`?season=null`).
+        if (!Number.isInteger(driverPages.season)) return;
         if (sectionFeature(state.view) && !SEASON_FEATURES.get(driverPages.season)) return;
         setLoading(null);
         delete document.body.dataset.seasonEmpty;
@@ -2351,6 +2357,7 @@
     /* ---------- Home: season overview and evidence from stored race results ---------- */
     const homePages = { cache: new Map(), category: 'All', geometry: new Map() };
     function homeData(season) {
+        if (!Number.isInteger(season)) season = defaultSeason();
         if (homePages.cache.has(season)) return homePages.cache.get(season);
         const data = { loading: true, summary: {}, drivers: [], constructors: [], entries: [], calendar: [], errors: [], meta: {} }; homePages.cache.set(season, data);
         const tasks = [['summary', `/api/v1/home?season=${season}`], ['drivers', `/api/v1/standings/drivers?season=${season}`], ['constructors', `/api/v1/standings/constructors?season=${season}`], ['calendar', `/api/v1/calendar?season=${season}`], ['entries', `/api/v1/results/season?season=${season}`]];
@@ -2443,7 +2450,7 @@
         });
     }
     function renderHome(root) {
-        const season = driverPages.season, data = homeData(season), filters = engineeringHead(root, 'Home', 'home', season); filters.parentElement.classList.add('home-page-head');
+        const season = driverPages.season || defaultSeason(), data = homeData(season), filters = engineeringHead(root, 'Home', 'home', season); filters.parentElement.classList.add('home-page-head');
         if (data.loading) { setLoading('Loading season overview…'); return; }
         const retry = () => { homePages.cache.delete(season); renderDriverPages(); };
         const unavailable = Object.entries(data.meta.summary?.sections || {}).filter(([, meta]) => meta.unavailable).map(([key]) => key), stale = Object.values(data.meta).some(meta => meta.stale);
@@ -2869,6 +2876,7 @@
         wireStandingsFilter();
         wireContentMotion();
         applyRoute();
+        appBooted = true;
         wireChrome();
         setInterval(updateHomeCountdown, 1000);
     }
