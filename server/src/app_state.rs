@@ -27,6 +27,9 @@ pub struct AppState {
     pub(crate) publisher: Option<crate::publisher_bridge::PublisherClient>,
     pub refresh_queue: crate::api::refresh::RefreshQueue,
     pub refresh_events: broadcast::Sender<crate::api::refresh::DataRefreshEvent>,
+    /// Serialises upstream provider work between the season sync loop and the
+    /// manual refresh worker so one endpoint is never fetched twice at once.
+    pub(crate) provider_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -55,6 +58,7 @@ impl AppState {
             publisher: None,
             refresh_queue: crate::api::refresh::RefreshQueue::default(),
             refresh_events,
+            provider_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

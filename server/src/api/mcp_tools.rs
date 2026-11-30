@@ -278,6 +278,15 @@ const TOOLS: &[Tool] = &[
             ],
         }],
     ),
+    tool(
+        "refresh_status",
+        "Operations: read the progress and result of a manual refresh job returned by refresh_data.",
+        &[op(
+            "",
+            "/api/v1/refresh/{jobId}",
+            &[path("jobId", Kind::String)],
+        )],
+    ),
 ];
 
 impl Param {
@@ -615,8 +624,8 @@ mod tests {
                 "duplicate REST {method} {path}"
             );
         }
-        assert!(names.len() <= 16);
-        assert_eq!(routes.len(), 28);
+        assert_eq!(names.len(), 17);
+        assert_eq!(routes.len(), 29);
         assert_eq!(routes, catalog);
     }
 

@@ -21,7 +21,38 @@ public struct RefreshRequest: Codable, Sendable {
 }
 
 public enum DataRefreshStatus: String, Codable, Sendable {
-    case inProgress, completed, partial, failed, rateLimited
+    case queued, inProgress, completed, partial, failed, rateLimited
+
+    public var isTerminal: Bool {
+        switch self {
+        case .queued, .inProgress: return false
+        case .completed, .partial, .failed, .rateLimited: return true
+        }
+    }
+}
+
+/// Pollable view of a manual refresh job. `202 Accepted` answers and
+/// `GET /api/v1/refresh/{jobId}` share this body.
+public struct RefreshJobStatus: Codable, Equatable, Sendable {
+    public let jobId: String
+    public let target: ManualRefreshTarget
+    public let season: Int
+    public let sessionId: String?
+    public let status: DataRefreshStatus
+    public let updatedAt: String?
+    public let retryAfter: String?
+    public let statusUrl: String
+
+    public var event: DataRefreshEvent {
+        DataRefreshEvent(
+            target: target,
+            season: season,
+            sessionId: sessionId,
+            status: status,
+            updatedAt: updatedAt ?? "",
+            retryAfter: retryAfter
+        )
+    }
 }
 
 public struct DataRefreshEvent: Codable, Equatable, Sendable {

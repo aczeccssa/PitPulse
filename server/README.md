@@ -46,8 +46,8 @@ With token enforcement disabled, MCP follows the same unauthenticated mode as th
 
 The endpoint accepts JSON-RPC over HTTP POST and returns JSON or an empty `202` for notifications.
 It does not create sessions or offer an SSE stream on `GET /mcp`.
-Use `tools/list` to discover the 16 tools below. Each grouped tool uses its
-`operation` argument to select a specific API capability. Scope is the 28
+Use `tools/list` to discover the 17 tools below. Each grouped tool uses its
+`operation` argument to select a specific API capability. Scope is the 29
 versioned application endpoints under `/api/v1`.
 
 | Area | Tools and operations |
@@ -59,12 +59,15 @@ versioned application endpoints under `/api/v1`.
 | Media | `get_media` (`seasons`, `manifest`, `driver`, `blob`) |
 | Circuit and weather | `get_track` (`config`, `geometry`, `weather`), `get_radar` (`frames`, `tile`) |
 | Live timing | `get_live_snapshot`, `get_live_events`, `get_team_radio` |
-| Operations | `get_service_status` (`health`, `seasonCache`), `refresh_data` |
+| Operations | `get_service_status` (`health`, `seasonCache`), `refresh_data`, `refresh_status` |
 
 Call `get_analysis` with `operation: "session"`, the canonical calendar
 `sessionId`, and the result row's `driverId` to read laps, stints and pit
 stops. Pass `lap` to request a single lap's telemetry. `refresh_data` changes
-server state and accepts the same inputs as `POST /api/v1/refresh`.
+server state and accepts the same inputs as `POST /api/v1/refresh`: a refresh
+that finishes within 15 seconds returns the completed `DataRefreshEvent`,
+otherwise the call returns `202` with a `jobId` and `statusUrl`, and
+`refresh_status` reads that job until its status is terminal.
 
 Parse `content[0].text` as JSON. JSON endpoints preserve the REST response
 body and metadata. `result._meta["pitpulse/rest"]` includes the HTTP status

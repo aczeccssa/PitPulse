@@ -142,6 +142,36 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(event.sessionId, "2026:1:race")
     }
 
+    func testManualRefreshPollsAnAcceptedJobUntilItIsTerminal() async throws {
+        var posts = 0
+        var polls = 0
+        URLProtocolStub.handler = { request in
+            if request.httpMethod == "POST" {
+                posts += 1
+                return Self.response(
+                    for: request,
+                    status: 202,
+                    headers: ["Content-Type": "application/json", "Location": "/api/v1/refresh/job1"],
+                    body: #"{"jobId":"job1","target":"calendar","season":2026,"sessionId":null,"status":"inProgress","updatedAt":null,"retryAfter":null,"statusUrl":"/api/v1/refresh/job1"}"#
+                )
+            }
+            polls += 1
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/v1/refresh/job1")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer secret")
+            return Self.response(
+                for: request,
+                body: #"{"jobId":"job1","target":"calendar","season":2026,"sessionId":null,"status":"completed","updatedAt":"2026-11-30T00:00:00Z","retryAfter":null,"statusUrl":"/api/v1/refresh/job1"}"#
+            )
+        }
+        let client = APIClient(baseURL: URL(string: "https://pitpulse.example")!, session: Self.session())
+        let event = try await client.refresh(target: .calendar, season: 2026, sessionId: nil, token: "secret")
+        XCTAssertEqual(event.status, .completed)
+        XCTAssertEqual(event.updatedAt, "2026-11-30T00:00:00Z")
+        XCTAssertEqual(posts, 1)
+        XCTAssertEqual(polls, 1)
+    }
+
     func testRateLimitParsesHTTPDateRetryAfter() async {
         URLProtocolStub.handler = { request in
             Self.response(for: request, status: 429, headers: ["Retry-After": "Wed, 02 Jan 2030 03:04:05 GMT"], body: "{}")

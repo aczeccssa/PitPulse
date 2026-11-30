@@ -26,6 +26,10 @@ use crate::{
 const PROVIDER: &str = "jolpica-alpha";
 const OPENF1_PROVIDER: &str = "openf1";
 const TICK: Duration = Duration::from_secs(30);
+/// One cycle syncs at most this many finished sessions before it yields. The
+/// remaining sessions stay due and are picked up by the next tick, so the
+/// scheduler never monopolises the runtime for a full season backlog.
+const MAX_RESULT_SESSIONS_PER_CYCLE: usize = 8;
 const SIX_HOURS: Duration = Duration::from_secs(6 * 60 * 60);
 
 pub struct SchedulerTasks(Vec<JoinHandle<()>>);
@@ -46,6 +50,7 @@ pub fn spawn(state: AppState) -> SchedulerTasks {
     let mut tasks = vec![];
     if !state.database.uses_central_season_data() {
         tasks.push(tokio::spawn(run_season_scheduler(scheduler_state)));
+        tasks.push(tokio::spawn(run_refresh_worker(state.clone())));
         tasks.push(tokio::spawn(crate::services::next_schedule::run(
             state.clone(),
         )));
@@ -882,11 +887,14 @@ pub async fn run_publisher(
         .map(|path| crate::publisher_bridge::serve(path, state.clone()))
         .transpose()?;
     let official = tokio::spawn(crate::services::next_schedule::run(state.clone()));
-    let scheduler = tokio::spawn(run_season_scheduler(state));
+    let scheduler = tokio::spawn(run_season_scheduler(state.clone()));
+    let refresh = tokio::spawn(run_refresh_worker(state));
     crate::server::shutdown_signal().await;
     scheduler.abort();
+    refresh.abort();
     official.abort();
     let _ = scheduler.await;
+    let _ = refresh.await;
     let _ = official.await;
     drop(bridge);
     Ok(())
@@ -909,24 +917,43 @@ pub(crate) async fn run_season_scheduler(state: AppState) {
     let mut interval = tokio::time::interval(TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            biased;
-            job = state.refresh_queue.next() => {
-                let request = job.request.clone();
-                let in_progress = refresh_event(&state, &request, RefreshStatus::InProgress, None).await;
-                let _ = state.refresh_events.send(in_progress);
-                let event = refresh_target(&state, &sync, &mut identities, &request).await;
-                let _ = state.refresh_events.send(event.clone());
-                let manual = state.refresh_queue.finish(job, event).await;
-                if manual {
-                    enqueue_background_refreshes(&state, &request).await;
-                }
-            }
-            _ = interval.tick() => {
-                if let Err(error) = sync_cycle(&state, &sync, &mut identities).await {
-                    tracing::warn!(%error, "scheduled season sync cycle failed");
-                }
-            }
+        interval.tick().await;
+        if let Err(error) = sync_cycle(&state, &sync, &mut identities).await {
+            tracing::warn!(%error, "scheduled season sync cycle failed");
+        }
+    }
+}
+
+/// Manual and background refreshes run on their own task so a long season
+/// cycle can never hold an HTTP request. `sync_cycle` only ever runs here when
+/// no refresh job is queued, and vice versa.
+pub(crate) async fn run_refresh_worker(state: AppState) {
+    let sync = ResultsSync {
+        jolpica: state.jolpica.clone(),
+        openf1: state.openf1.clone(),
+        timeout: Duration::from_secs(8),
+    };
+    let mut identities = if let Some(season) = current_season(&state).await {
+        sync.cached_identity_maps(&state.database, season)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    loop {
+        let job = state.refresh_queue.next().await;
+        let request = job.request.clone();
+        let in_progress = refresh_event(&state, &request, RefreshStatus::InProgress, None).await;
+        let _ = state.refresh_events.send(in_progress);
+        let event = {
+            let _gate = state.provider_gate.lock().await;
+            refresh_target(&state, &sync, &mut identities, &request).await
+        };
+        let _ = state.refresh_events.send(event.clone());
+        let manual = state.refresh_queue.finish(job, event).await;
+        if manual {
+            enqueue_background_refreshes(&state, &request).await;
         }
     }
 }
@@ -963,49 +990,53 @@ async fn sync_cycle(
             SIX_HOURS
         };
     let calendar_key = format!("calendar-{season}");
-    if periodic_due(
-        &state.database,
-        PROVIDER,
-        &calendar_key,
-        &now,
-        calendar_delay,
-    )
-    .await?
     {
-        let attempt = begin_job(&state.database, PROVIDER, &calendar_key, &now).await?;
-        let sync = CalendarSync {
-            jolpica: state.jolpica.clone(),
-            openf1: state.openf1.clone(),
-            timeout: Duration::from_secs(8),
-        };
-        match sync.sync_season_once(&state.database, season).await {
-            Ok(meetings) => {
-                tracing::info!(season, count = meetings.len(), "calendar cache refreshed");
-                record_success(
-                    &state.database,
-                    PROVIDER,
-                    &calendar_key,
-                    calendar_delay,
-                    None,
-                )
-                .await?;
-            }
-            Err(error) => {
-                record_failure(
-                    &state.database,
-                    PROVIDER,
-                    &calendar_key,
-                    attempt,
-                    error,
-                    None,
-                )
-                .await?
+        let _gate = state.provider_gate.lock().await;
+        if periodic_due(
+            &state.database,
+            PROVIDER,
+            &calendar_key,
+            &now,
+            calendar_delay,
+        )
+        .await?
+        {
+            let attempt = begin_job(&state.database, PROVIDER, &calendar_key, &now).await?;
+            let sync = CalendarSync {
+                jolpica: state.jolpica.clone(),
+                openf1: state.openf1.clone(),
+                timeout: Duration::from_secs(8),
+            };
+            match sync.sync_season_once(&state.database, season).await {
+                Ok(meetings) => {
+                    tracing::info!(season, count = meetings.len(), "calendar cache refreshed");
+                    record_success(
+                        &state.database,
+                        PROVIDER,
+                        &calendar_key,
+                        calendar_delay,
+                        None,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    record_failure(
+                        &state.database,
+                        PROVIDER,
+                        &calendar_key,
+                        attempt,
+                        error,
+                        None,
+                    )
+                    .await?
+                }
             }
         }
     }
 
     if state.openf1.enabled {
         let endpoint = format!("calendar-{season}");
+        let _gate = state.provider_gate.lock().await;
         if periodic_due(
             &state.database,
             OPENF1_PROVIDER,
@@ -1058,26 +1089,30 @@ async fn sync_cycle(
         .await
         .map_err(|error| error.to_string())?;
     let identity_key = format!("identity-{season}");
-    if periodic_due(&state.database, PROVIDER, &identity_key, &now, SIX_HOURS).await? {
-        let attempt = begin_job(&state.database, PROVIDER, &identity_key, &now).await?;
-        match results
-            .load_identity_maps_once(&state.database, season)
-            .await
-        {
-            Ok(maps) => {
-                *identities = Some(maps);
-                record_success(&state.database, PROVIDER, &identity_key, SIX_HOURS, None).await?;
-            }
-            Err(error) => {
-                record_failure(
-                    &state.database,
-                    PROVIDER,
-                    &identity_key,
-                    attempt,
-                    error,
-                    None,
-                )
-                .await?
+    {
+        let _gate = state.provider_gate.lock().await;
+        if periodic_due(&state.database, PROVIDER, &identity_key, &now, SIX_HOURS).await? {
+            let attempt = begin_job(&state.database, PROVIDER, &identity_key, &now).await?;
+            match results
+                .load_identity_maps_once(&state.database, season)
+                .await
+            {
+                Ok(maps) => {
+                    *identities = Some(maps);
+                    record_success(&state.database, PROVIDER, &identity_key, SIX_HOURS, None)
+                        .await?;
+                }
+                Err(error) => {
+                    record_failure(
+                        &state.database,
+                        PROVIDER,
+                        &identity_key,
+                        attempt,
+                        error,
+                        None,
+                    )
+                    .await?
+                }
             }
         }
     }
@@ -1086,46 +1121,55 @@ async fn sync_cycle(
         return Ok(());
     };
     let driver_key = format!("standings-drivers-{season}");
-    if periodic_due(&state.database, PROVIDER, &driver_key, &now, SIX_HOURS).await? {
-        let attempt = begin_job(&state.database, PROVIDER, &driver_key, &now).await?;
-        match results
-            .sync_driver_standings_once(&state.database, season, identities)
-            .await
-        {
-            Ok(false) if state.database.uses_central_season_data() => {
-                record_empty(&state.database, PROVIDER, &driver_key, attempt, None).await?;
-            }
-            Ok(_) => {
-                record_success(&state.database, PROVIDER, &driver_key, SIX_HOURS, None).await?
-            }
-            Err(error) => {
-                record_failure(&state.database, PROVIDER, &driver_key, attempt, error, None).await?
+    {
+        let _gate = state.provider_gate.lock().await;
+        if periodic_due(&state.database, PROVIDER, &driver_key, &now, SIX_HOURS).await? {
+            let attempt = begin_job(&state.database, PROVIDER, &driver_key, &now).await?;
+            match results
+                .sync_driver_standings_once(&state.database, season, identities)
+                .await
+            {
+                Ok(false) if state.database.uses_central_season_data() => {
+                    record_empty(&state.database, PROVIDER, &driver_key, attempt, None).await?;
+                }
+                Ok(_) => {
+                    record_success(&state.database, PROVIDER, &driver_key, SIX_HOURS, None).await?
+                }
+                Err(error) => {
+                    record_failure(&state.database, PROVIDER, &driver_key, attempt, error, None)
+                        .await?
+                }
             }
         }
     }
     let constructor_key = format!("standings-constructors-{season}");
-    if periodic_due(&state.database, PROVIDER, &constructor_key, &now, SIX_HOURS).await? {
-        let attempt = begin_job(&state.database, PROVIDER, &constructor_key, &now).await?;
-        match results
-            .sync_constructor_standings_once(&state.database, season, identities)
-            .await
-        {
-            Ok(false) if state.database.uses_central_season_data() => {
-                record_empty(&state.database, PROVIDER, &constructor_key, attempt, None).await?;
-            }
-            Ok(_) => {
-                record_success(&state.database, PROVIDER, &constructor_key, SIX_HOURS, None).await?
-            }
-            Err(error) => {
-                record_failure(
-                    &state.database,
-                    PROVIDER,
-                    &constructor_key,
-                    attempt,
-                    error,
-                    None,
-                )
-                .await?
+    {
+        let _gate = state.provider_gate.lock().await;
+        if periodic_due(&state.database, PROVIDER, &constructor_key, &now, SIX_HOURS).await? {
+            let attempt = begin_job(&state.database, PROVIDER, &constructor_key, &now).await?;
+            match results
+                .sync_constructor_standings_once(&state.database, season, identities)
+                .await
+            {
+                Ok(false) if state.database.uses_central_season_data() => {
+                    record_empty(&state.database, PROVIDER, &constructor_key, attempt, None)
+                        .await?;
+                }
+                Ok(_) => {
+                    record_success(&state.database, PROVIDER, &constructor_key, SIX_HOURS, None)
+                        .await?
+                }
+                Err(error) => {
+                    record_failure(
+                        &state.database,
+                        PROVIDER,
+                        &constructor_key,
+                        attempt,
+                        error,
+                        None,
+                    )
+                    .await?
+                }
             }
         }
     }
@@ -1143,7 +1187,8 @@ async fn sync_cycle(
         .await
         .map_err(|error| error.to_string())?
         .0;
-    for meeting in meetings
+    let mut processed = 0usize;
+    'meetings: for meeting in meetings
         .iter()
         .filter(|meeting| meeting.status.as_str() != "cancelled")
     {
@@ -1160,9 +1205,15 @@ async fn sync_cycle(
                 continue;
             }
             let endpoint = format!("results-{}", session.id);
+            let _gate = state.provider_gate.lock().await;
             if !result_due(&state.database, PROVIDER, &endpoint, &now).await? {
                 continue;
             }
+            if processed >= MAX_RESULT_SESSIONS_PER_CYCLE {
+                break 'meetings;
+            }
+            processed += 1;
+            tokio::task::yield_now().await;
             let previous = state
                 .database
                 .sync_status(PROVIDER, &endpoint)

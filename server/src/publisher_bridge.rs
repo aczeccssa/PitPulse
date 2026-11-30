@@ -21,7 +21,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use crate::{
     api::{
         dto::SyncStatus,
-        refresh::{DataRefreshEvent, RefreshRequest, run_manual_refresh},
+        refresh::{DataRefreshEvent, RefreshJobStatus, RefreshRequest, run_manual_refresh},
     },
     app_state::AppState,
     error::{ApiError, StorageError},
@@ -29,6 +29,7 @@ use crate::{
 
 const ORIGIN: &str = "http://publisher";
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(85);
+const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STATUS_TIMEOUT: Duration = Duration::from_millis(250);
 const EVENT_LIMIT: usize = 16 * 1024;
 const EVENT_HEARTBEAT: Duration = Duration::from_secs(5);
@@ -64,21 +65,66 @@ impl PublisherClient {
             .send()
             .await
             .map_err(|_| ApiError::RefreshUnavailable)?;
-        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-            let error = response.json::<serde_json::Value>().await.ok();
-            if error
-                .as_ref()
-                .is_some_and(|value| value["error"]["code"] == "refresh_queue_full")
-            {
-                return Err(ApiError::RefreshQueueFull);
-            }
-        } else if response.status() == StatusCode::OK {
-            return response
+        match response.status() {
+            StatusCode::OK => response
                 .json()
                 .await
-                .map_err(|_| ApiError::RefreshUnavailable);
+                .map_err(|_| ApiError::RefreshUnavailable),
+            StatusCode::ACCEPTED => {
+                let job = response
+                    .json::<RefreshJobStatus>()
+                    .await
+                    .map_err(|_| ApiError::RefreshUnavailable)?;
+                self.wait_for_refresh(job).await
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                let error = response.json::<serde_json::Value>().await.ok();
+                if error
+                    .as_ref()
+                    .is_some_and(|value| value["error"]["code"] == "refresh_queue_full")
+                {
+                    return Err(ApiError::RefreshQueueFull);
+                }
+                Err(ApiError::RefreshUnavailable)
+            }
+            _ => Err(ApiError::RefreshUnavailable),
         }
-        Err(ApiError::RefreshUnavailable)
+    }
+
+    /// The publisher answers a slow refresh with `202` and a job id; follow the
+    /// job so the local caller still receives a terminal refresh event.
+    async fn wait_for_refresh(
+        &self,
+        mut job: RefreshJobStatus,
+    ) -> Result<DataRefreshEvent, ApiError> {
+        let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
+        loop {
+            if job.status.is_terminal() {
+                return Ok(job.into_event());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ApiError::RefreshUnavailable);
+            }
+            tokio::time::sleep(REFRESH_POLL_INTERVAL).await;
+            let mut url = reqwest::Url::parse(ORIGIN).expect("static publisher origin");
+            url.path_segments_mut()
+                .expect("publisher base URL")
+                .extend(["refresh", job.job_id.as_str()]);
+            let response = self
+                .0
+                .get(url)
+                .timeout(STATUS_TIMEOUT)
+                .send()
+                .await
+                .map_err(|_| ApiError::RefreshUnavailable)?;
+            if response.status() != StatusCode::OK {
+                return Err(ApiError::RefreshUnavailable);
+            }
+            job = response
+                .json()
+                .await
+                .map_err(|_| ApiError::RefreshUnavailable)?;
+        }
     }
 
     pub(crate) async fn sync_status(&self, endpoint: &str) -> Option<SyncStatus> {
@@ -178,6 +224,7 @@ pub(crate) fn serve(path: &Path, state: AppState) -> anyhow::Result<PublisherLis
     let router = Router::new()
         .route("/ready", get(ready))
         .route("/refresh", post(refresh))
+        .route("/refresh/{jobId}", get(refresh_status))
         .route("/status/{endpoint}", get(status))
         .route("/events", get(events))
         .with_state(state);
@@ -202,8 +249,20 @@ async fn ready(State(state): State<AppState>) -> StatusCode {
 async fn refresh(
     State(state): State<AppState>,
     Json(request): Json<RefreshRequest>,
-) -> Result<Json<DataRefreshEvent>, ApiError> {
+) -> Result<Response, ApiError> {
     run_manual_refresh(&state.refresh_queue, request).await
+}
+
+async fn refresh_status(
+    State(state): State<AppState>,
+    RoutePath(job_id): RoutePath<String>,
+) -> Result<Json<RefreshJobStatus>, ApiError> {
+    state
+        .refresh_queue
+        .status(&job_id)
+        .await
+        .map(Json)
+        .ok_or(ApiError::NotFound)
 }
 
 async fn status(
@@ -289,7 +348,9 @@ mod tests {
         assert!(serve(&socket, publisher.clone()).is_err());
         let central = central.with_publisher_socket(&socket).unwrap();
         let legacy_loop = tokio::spawn(scheduler::run_season_scheduler(legacy.clone()));
+        let legacy_refresh = tokio::spawn(scheduler::run_refresh_worker(legacy.clone()));
         let publisher_loop = tokio::spawn(scheduler::run_season_scheduler(publisher.clone()));
+        let publisher_refresh = tokio::spawn(scheduler::run_refresh_worker(publisher.clone()));
         let client = central.publisher.clone().unwrap();
         let mut events = central.refresh_events.subscribe();
         let event_relay = tokio::spawn(client.clone().relay_events(central.refresh_events.clone()));
@@ -342,7 +403,9 @@ mod tests {
         assert!(client.sync_status("calendar-2025").await.is_none());
         event_relay.abort();
         legacy_loop.abort();
+        legacy_refresh.abort();
         publisher_loop.abort();
+        publisher_refresh.abort();
         drop(bridge);
         assert!(!socket.exists());
         assert_eq!(
