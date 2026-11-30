@@ -121,6 +121,7 @@ final class MobileModel: ObservableObject {
     @Published var seasonArchive: APIEnvelope<[SeasonResultWeekend]>?
     @Published var seasonArchiveError: String?
     var seasonArchiveTask: Task<Void, Never>?
+    var seasonArchiveLoadedAt: Date?
     @Published var credentialRevision = 0
 
     var dataContext: String { "\(serverURL?.absoluteString ?? serverText)|\(season)|\(credentialRevision)" }
@@ -137,6 +138,7 @@ final class MobileModel: ObservableObject {
         seasonArchiveTask = nil
         seasonArchive = nil
         seasonArchiveError = nil
+        seasonArchiveLoadedAt = nil
         meetings = []
         loadState = .idle
         healthText = nil
@@ -178,6 +180,10 @@ final class MobileModel: ObservableObject {
             store.onStreamConnected = { [weak self] in
                 guard let self else { return }
                 MediaCache.shared.refresh(from: self.serverURL, token: self.currentToken)
+            }
+            store.onDataRefresh = { [weak self] event in
+                guard let self, series == .f1 else { return }
+                self.handleDataRefresh(event)
             }
         }
         #if DEBUG

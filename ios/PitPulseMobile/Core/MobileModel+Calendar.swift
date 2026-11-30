@@ -88,12 +88,22 @@ extension MobileModel {
         }
     }
 
+    /// The season archive is a multi-megabyte snapshot, so reuse it for a short
+    /// window instead of refetching on every tab switch.
+    nonisolated static let seasonArchiveMaximumAge: TimeInterval = 60
+
     func loadSeasonArchive(force: Bool = false) async {
+        let callStarted = Date()
         if let seasonArchiveTask {
             await seasonArchiveTask.value
-            return
+            // A load that finished after this call began already satisfies a
+            // forced refresh.
+            if force, let loadedAt = seasonArchiveLoadedAt, loadedAt >= callStarted {
+                return
+            }
         }
-        guard force || seasonArchive == nil else { return }
+        guard force || seasonArchive == nil
+                || Self.seasonArchiveNeedsRefresh(loadedAt: seasonArchiveLoadedAt) else { return }
         guard let serverURL else {
             seasonArchiveError = "服务器地址无效"
             return
@@ -106,6 +116,7 @@ extension MobileModel {
                 let envelope = try await APIClient(baseURL: serverURL).seasonResults(season: requestSeason, token: token)
                 guard context == dataContext, !Task.isCancelled else { return }
                 seasonArchive = envelope
+                seasonArchiveLoadedAt = .now
                 seasonArchiveError = nil
             } catch {
                 guard context == dataContext, !Task.isCancelled else { return }
@@ -115,6 +126,21 @@ extension MobileModel {
         }
         seasonArchiveTask = task
         await task.value
+    }
+
+    nonisolated static func seasonArchiveNeedsRefresh(loadedAt: Date?, now: Date = .now) -> Bool {
+        guard let loadedAt else { return true }
+        return now.timeIntervalSince(loadedAt) >= seasonArchiveMaximumAge
+    }
+
+    /// The server reloads results after a race and announces it on the live
+    /// stream. Force a fresh archive so new sessions and results appear
+    /// without waiting for a tab switch or app relaunch.
+    func handleDataRefresh(_ event: DataRefreshEvent) {
+        guard event.target == .results,
+              event.season == season,
+              event.status == .completed || event.status == .partial else { return }
+        Task { await loadSeasonArchive(force: true) }
     }
 
     func loadWidgetHighlights(force: Bool = false) async {

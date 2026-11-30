@@ -666,10 +666,12 @@ struct RootView: View {
                 }
                 Task {
                     async let liveCalendar: Void = model.loadCurrentSeasonLiveCalendar()
+                    async let archive: Void = model.loadSeasonArchive()
                     await model.loadCalendar(force: true)
                     model.updateScheduledLiveSession()
                     await model.loadWidgetHighlights()
                     await liveCalendar
+                    await archive
                 }
             }
         }
