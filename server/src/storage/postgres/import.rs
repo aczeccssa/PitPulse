@@ -193,11 +193,7 @@ fn load(path: &Path) -> Result<Vec<Snapshot>, StorageError> {
             table.key.join(", ")
         );
         let mut stmt = tx.prepare(&sql)?;
-        let columns: Vec<String> = stmt
-            .column_names()
-            .iter()
-            .map(ToString::to_string)
-            .collect();
+        let columns: Vec<String> = stmt.column_names().map(ToString::to_string).collect();
         let mut rows = stmt.query([FIRST_SEASON])?;
         let mut values = Vec::new();
         while let Some(row) = rows.next()? {
