@@ -15,14 +15,14 @@ native-tls = "0.2"
 postgres-native-tls = "0.5"
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 url = "2"
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 scraper = { version = "0.24", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-toml = "0.9"
+toml = "1.2.3"
 futures-util = "0.3"
 httpdate = "1"
 tracing = "0.1"
