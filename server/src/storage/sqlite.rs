@@ -25,6 +25,7 @@ use crate::{
 const ANALYSIS_CACHE_GZIP_PREFIX: &[u8] = b"\x00PULSEGZ\x01";
 const MAX_DECOMPRESSED_ANALYSIS_BYTES: usize = 16 * 1024 * 1024;
 
+const MIGRATION_0012: &str = include_str!("migrations/0012_season_analysis_generation.sql");
 const MIGRATION_0011: &str = include_str!("migrations/0011_next_season_schedule.sql");
 const MIGRATION_0009: &str = include_str!("migrations/0009_live_snapshot_cache.sql");
 const MIGRATION_0008: &str = include_str!("migrations/0008_driver_numbers.sql");
@@ -54,13 +55,17 @@ enum SyncStateOutcome<'a> {
 #[derive(Clone)]
 pub struct Database {
     connection: Arc<Mutex<Connection>>,
+    season_reader: Option<super::postgres::Postgres>,
+    season_publisher: Option<super::postgres::Postgres>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScheduleSnapshot {
     pub events: Vec<ScheduleEvent>,
     pub revision: u64,
     pub checked_at: String,
     pub updated_at: String,
+    pub stale: bool,
 }
 
 impl Database {
@@ -79,7 +84,90 @@ impl Database {
         )?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
+            season_reader: None,
+            season_publisher: None,
         })
+    }
+
+    /// Attach the canonical reader. Canonical SQLite writes then fail closed.
+    pub fn with_season_reader(mut self, reader: super::postgres::Postgres) -> Self {
+        self.season_reader = Some(reader);
+        self
+    }
+
+    /// Used only by the headless publish-sync command. Canonical reads and
+    /// writes use Postgres. SQLite still records retry state.
+    pub fn with_season_publisher(mut self, publisher: super::postgres::Postgres) -> Self {
+        self.season_reader = Some(publisher.clone());
+        self.season_publisher = Some(publisher);
+        self
+    }
+
+    pub(crate) async fn publisher_ready(&self) -> Result<(), StorageError> {
+        self.season_publisher
+            .as_ref()
+            .ok_or(StorageError::SeasonReadOnly)?
+            .publisher_ready()
+            .await
+    }
+
+    pub fn uses_central_season_data(&self) -> bool {
+        self.season_reader.is_some()
+    }
+
+    pub(crate) fn season_reader(&self) -> Option<&super::postgres::Postgres> {
+        self.season_reader.as_ref()
+    }
+
+    pub async fn season_cache_stats(&self) -> Option<super::postgres::SeasonCacheStats> {
+        let reader = self.season_reader()?;
+        let mut stats = reader.cache_stats();
+        stats.disk_bytes = reader.disk_cache_bytes().await;
+        Some(stats)
+    }
+
+    /// Revisions of both the origin and the local analysis archive affect
+    /// mixed projections. The trigger catches any local producer of those rows.
+    pub(crate) async fn analysis_generation(
+        &self,
+        reader: &super::postgres::Postgres,
+    ) -> Result<(i64, i64), StorageError> {
+        let connection = self.connection.clone();
+        let (local, origin) = tokio::try_join!(
+            async {
+                Ok::<_, StorageError>(
+                    spawn_blocking(move || {
+                        connection.blocking_lock().query_row(
+                            "SELECT generation FROM season_analysis_generation WHERE id=1",
+                            [],
+                            |row| row.get::<_, i64>(0),
+                        )
+                    })
+                    .await??,
+                )
+            },
+            reader.current_generation(),
+        )?;
+        Ok((local, origin))
+    }
+
+    async fn standings_season(&self, season: Option<i64>) -> Result<i64, StorageError> {
+        match season {
+            Some(value) => Ok(value),
+            None => self
+                .utc_now()
+                .await?
+                .get(..4)
+                .and_then(|v| v.parse().ok())
+                .ok_or(StorageError::SeasonDataInvalid),
+        }
+    }
+
+    fn require_legacy_writer(&self) -> Result<(), StorageError> {
+        if self.uses_central_season_data() {
+            return Err(StorageError::SeasonReadOnly);
+        }
+        Ok(())
     }
 
     pub async fn migrate(&self) -> Result<(), StorageError> {
@@ -134,6 +222,9 @@ impl Database {
     }
 
     pub async fn racing_seasons_before(&self, season: i64) -> Result<Vec<i64>, StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.racing_seasons_before(season).await;
+        }
         let connection = Arc::clone(&self.connection);
         Ok(spawn_blocking(move || -> Result<Vec<i64>, rusqlite::Error> {
             let connection = connection.blocking_lock();
@@ -274,6 +365,12 @@ impl Database {
         constructors: &[serde_json::Value],
         fetched_at: &str,
     ) -> Result<(), StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher
+                .save_identity_cache(season, drivers, constructors, fetched_at)
+                .await;
+        }
+        self.require_legacy_writer()?;
         let connection = Arc::clone(&self.connection);
         let drivers = serde_json::to_string(drivers).unwrap_or_else(|_| "[]".to_string());
         let constructors = serde_json::to_string(constructors).unwrap_or_else(|_| "[]".to_string());
@@ -292,6 +389,9 @@ impl Database {
         &self,
         season: i64,
     ) -> Result<Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)>, StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.identity_cache(season).await;
+        }
         let connection = Arc::clone(&self.connection);
         Ok(spawn_blocking(move || {
             let connection = connection.blocking_lock();
@@ -430,6 +530,9 @@ impl Database {
         &self,
         season: i64,
     ) -> Result<Option<ScheduleSnapshot>, StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.next_season_schedule(season).await;
+        }
         let connection = Arc::clone(&self.connection);
         spawn_blocking(move || {
             let row = connection
@@ -461,6 +564,7 @@ impl Database {
                     revision,
                     checked_at,
                     updated_at,
+                    stale: false,
                 })
             })
             .transpose()
@@ -469,6 +573,9 @@ impl Database {
     }
 
     pub async fn published_schedule_openings(&self) -> Result<BTreeMap<i64, String>, StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.published_schedule_openings().await;
+        }
         let connection = Arc::clone(&self.connection);
         Ok(spawn_blocking(move || {
             let connection = connection.blocking_lock();
@@ -491,6 +598,12 @@ impl Database {
         events_json: String,
         now: String,
     ) -> Result<(), StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher
+                .save_next_season_schedule(season, &events_json, &now)
+                .await;
+        }
+        self.require_legacy_writer()?;
         let connection = Arc::clone(&self.connection);
         spawn_blocking(move || {
             connection.blocking_lock().execute(
@@ -511,6 +624,9 @@ impl Database {
         &self,
         season: Option<i64>,
     ) -> Result<(Vec<Meeting>, Meta), StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.calendar(season).await;
+        }
         let connection = Arc::clone(&self.connection);
         let result = spawn_blocking(move || {
             let connection = connection.blocking_lock();
@@ -559,6 +675,9 @@ impl Database {
         &self,
         season: Option<i64>,
     ) -> Result<(Option<Meeting>, Meta), StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.next_meeting_at(season, &self.utc_now().await?).await;
+        }
         let connection = Arc::clone(&self.connection);
         let result = spawn_blocking(move || {
             let connection = connection.blocking_lock();
@@ -580,6 +699,9 @@ impl Database {
         season: Option<i64>,
         now: &str,
     ) -> Result<(Option<Meeting>, Meta), StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.next_meeting_at(season, now).await;
+        }
         let connection = Arc::clone(&self.connection);
         let now = now.to_string();
         let result = spawn_blocking(move || {
@@ -595,6 +717,9 @@ impl Database {
         &self,
         session_id: &str,
     ) -> Result<(Vec<SessionResult>, Meta), StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.session_results(session_id).await;
+        }
         let connection = Arc::clone(&self.connection);
         let lookup_id = session_id.to_string();
         let results = spawn_blocking(move || {
@@ -636,6 +761,9 @@ impl Database {
     }
 
     pub async fn session_season(&self, session_id: &str) -> Result<Option<i64>, StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader.session_season(session_id).await;
+        }
         let connection = Arc::clone(&self.connection);
         let session_id = session_id.to_owned();
         Ok(spawn_blocking(move || {
@@ -647,6 +775,9 @@ impl Database {
     }
 
     pub async fn session_exists(&self, session_id: &str) -> Result<bool, StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return Ok(reader.session_season(session_id).await?.is_some());
+        }
         let connection = Arc::clone(&self.connection);
         let session_id = session_id.to_string();
         Ok(spawn_blocking(move || -> Result<bool, rusqlite::Error> {
@@ -692,6 +823,11 @@ impl Database {
         &self,
         season: Option<i64>,
     ) -> Result<(Vec<DriverStanding>, Meta), StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader
+                .driver_standings(self.standings_season(season).await?)
+                .await;
+        }
         let connection = Arc::clone(&self.connection);
         let rows = spawn_blocking(move || {
             let connection = connection.blocking_lock();
@@ -725,6 +861,11 @@ impl Database {
         &self,
         season: Option<i64>,
     ) -> Result<(Vec<ConstructorStanding>, Meta), StorageError> {
+        if let Some(reader) = &self.season_reader {
+            return reader
+                .constructor_standings(self.standings_season(season).await?)
+                .await;
+        }
         let connection = Arc::clone(&self.connection);
         let rows = spawn_blocking(move || {
             let connection = connection.blocking_lock();
@@ -775,6 +916,10 @@ impl Database {
         mut rows: Vec<SessionResult>,
         quality: &str,
     ) -> Result<i64, StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher.replace_session_results(rows, quality).await;
+        }
+        self.require_legacy_writer()?;
         let Some(session_id) = rows.first().map(|row| row.session_id.clone()) else {
             return Ok(0);
         };
@@ -851,6 +996,10 @@ impl Database {
         &self,
         rows: Vec<DriverStanding>,
     ) -> Result<i64, StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher.replace_driver_standings(rows).await;
+        }
+        self.require_legacy_writer()?;
         let Some(season) = rows.first().map(|row| row.season) else {
             return Ok(0);
         };
@@ -879,6 +1028,10 @@ impl Database {
         &self,
         rows: Vec<ConstructorStanding>,
     ) -> Result<i64, StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher.replace_constructor_standings(rows).await;
+        }
+        self.require_legacy_writer()?;
         let Some(season) = rows.first().map(|row| row.season) else {
             return Ok(0);
         };
@@ -908,6 +1061,12 @@ impl Database {
         drivers: Vec<(String, String, String)>,
         constructors: Vec<(String, String, String)>,
     ) -> Result<(), StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher
+                .store_provider_mappings(drivers, constructors)
+                .await;
+        }
+        self.require_legacy_writer()?;
         let connection = Arc::clone(&self.connection);
         spawn_blocking(move || {
             let mut connection = connection.blocking_lock();
@@ -928,6 +1087,10 @@ impl Database {
         meetings: &[Meeting],
         fetched_at: &str,
     ) -> Result<u64, StorageError> {
+        if let Some(publisher) = &self.season_publisher {
+            return publisher.replace_calendar(meetings, fetched_at).await;
+        }
+        self.require_legacy_writer()?;
         let meetings = meetings.to_vec();
         let fetched_at = fetched_at.to_string();
         let connection = Arc::clone(&self.connection);
@@ -949,7 +1112,7 @@ impl Database {
     }
 }
 
-fn meta_from_snapshot(
+pub(super) fn meta_from_snapshot(
     source: String,
     source_updated_at: Option<String>,
     fetched_at: String,
@@ -979,7 +1142,7 @@ fn meta_from_snapshot(
     }
 }
 
-fn quality_rank(value: &str) -> u8 {
+pub(super) fn quality_rank(value: &str) -> u8 {
     match value {
         "partial" => 1,
         "provisional" => 2,
@@ -988,7 +1151,7 @@ fn quality_rank(value: &str) -> u8 {
     }
 }
 
-fn same_result_content(old: &SessionResult, new: &SessionResult) -> bool {
+pub(super) fn same_result_content(old: &SessionResult, new: &SessionResult) -> bool {
     let mut old = old.clone();
     let mut new = new.clone();
     old.fetched_at.clear();
@@ -1240,6 +1403,9 @@ fn apply_migrations(connection: &Connection) -> Result<(), StorageError> {
     if version < 11 {
         connection.execute_batch(MIGRATION_0011)?;
     }
+    if version < 12 {
+        connection.execute_batch(MIGRATION_0012)?;
+    }
 
     Ok(())
 }
@@ -1447,7 +1613,7 @@ fn upsert_calendar(
     Ok(max_revision)
 }
 
-fn stable_calendar_hash(meetings: &[&Meeting]) -> String {
+pub(super) fn stable_calendar_hash(meetings: &[&Meeting]) -> String {
     let mut content = meetings
         .iter()
         .map(|meeting| {

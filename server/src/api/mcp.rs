@@ -1,25 +1,23 @@
-use std::collections::HashMap;
-
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Request, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{app_state::AppState, error::ApiError};
+use crate::app_state::AppState;
 
-use super::{middleware::require_mcp_token, routes};
+use super::{mcp_tools, middleware::require_mcp_token};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18"];
 
-pub(crate) fn router(state: AppState) -> Router<AppState> {
+pub(crate) fn router(state: AppState, rest: Router) -> Router<AppState> {
     Router::new()
         .route("/mcp", post(post_message))
+        .layer(Extension(rest))
         .route_layer(DefaultBodyLimit::max(64 * 1024))
         .route_layer(middleware::from_fn_with_state(state, require_mcp_token))
         .route_layer(middleware::from_fn(reject_browser_origin))
@@ -35,7 +33,7 @@ async fn reject_browser_origin(request: Request, next: Next) -> Response {
 }
 
 async fn post_message(
-    State(state): State<AppState>,
+    Extension(rest): Extension<Router>,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
@@ -98,8 +96,8 @@ async fn post_message(
             })
         }
         Some("ping") => json!({}),
-        Some("tools/list") => json!({"tools": tools()}),
-        Some("tools/call") => match call_tool(state, params).await {
+        Some("tools/list") => json!({"tools": mcp_tools::list()}),
+        Some("tools/call") => match mcp_tools::call(rest, &headers, params).await {
             Ok(result) => result,
             Err(message) => return rpc_error(id.clone(), -32602, message).into_response(),
         },
@@ -110,141 +108,4 @@ async fn post_message(
 
 fn rpc_error(id: Value, code: i32, message: &str) -> Json<Value> {
     Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
-}
-
-fn tools() -> [Value; 6] {
-    let season = json!({"season": {
-        "type": "integer", "minimum": crate::services::FIRST_SEASON, "maximum": 9999,
-        "description": "Season year. Defaults to the current season."
-    }});
-    [
-        read_tool(
-            "get_calendar",
-            "List scheduled F1 meetings and sessions.",
-            &season,
-            &[],
-        ),
-        read_tool(
-            "get_next_meeting",
-            "Get the next scheduled F1 meeting.",
-            &season,
-            &[],
-        ),
-        read_tool(
-            "get_driver_standings",
-            "Get F1 driver standings.",
-            &season,
-            &[],
-        ),
-        read_tool(
-            "get_constructor_standings",
-            "Get F1 constructor standings.",
-            &season,
-            &[],
-        ),
-        read_tool(
-            "get_session_results",
-            "Get classifications for an F1 session.",
-            &json!({"sessionId": {"type": "string", "minLength": 1}}),
-            &["sessionId"],
-        ),
-        read_tool(
-            "get_live_snapshot",
-            "Get the latest F1 or WEC timing snapshot.",
-            &json!({"series": {"type": "string", "enum": ["f1", "wec"], "default": "f1"}}),
-            &[],
-        ),
-    ]
-}
-
-fn read_tool(name: &str, description: &str, properties: &Value, required: &[&str]) -> Value {
-    json!({
-        "name": name, "description": description,
-        "inputSchema": {
-            "type": "object", "properties": properties, "required": required, "additionalProperties": false
-        },
-        "annotations": {"readOnlyHint": true, "openWorldHint": false}
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SeasonArgs {
-    season: Option<i64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SessionArgs {
-    session_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LiveArgs {
-    series: Option<String>,
-}
-
-fn arguments<T: serde::de::DeserializeOwned>(args: Option<&Value>) -> Result<T, &'static str> {
-    if args.is_some_and(|args| !args.is_object()) {
-        return Err("Tool arguments must be an object");
-    }
-    serde_json::from_value(args.cloned().unwrap_or_else(|| json!({})))
-        .map_err(|_| "Invalid tool arguments")
-}
-
-async fn call_tool(state: AppState, params: Option<&Value>) -> Result<Value, &'static str> {
-    let params = params.ok_or("Tool name is required")?;
-    let name = params["name"].as_str().ok_or("Tool name is required")?;
-    let args = params.get("arguments");
-    let state = State(state);
-    let result = match name {
-        "get_calendar"
-        | "get_next_meeting"
-        | "get_driver_standings"
-        | "get_constructor_standings" => {
-            let args: SeasonArgs = arguments(args)?;
-            let query = Query(
-                args.season
-                    .into_iter()
-                    .map(|year| ("season".into(), year.to_string()))
-                    .collect(),
-            );
-            match name {
-                "get_calendar" => routes::calendar(state, query).await,
-                "get_next_meeting" => routes::next_meeting(state, query).await,
-                "get_driver_standings" => routes::driver_standings(state, query).await,
-                _ => routes::constructor_standings(state, query).await,
-            }
-        }
-        "get_session_results" => {
-            let args: SessionArgs = arguments(args)?;
-            if args.session_id.trim().is_empty() {
-                return Err("sessionId must not be blank");
-            }
-            routes::session_results(state, Path(args.session_id)).await
-        }
-        "get_live_snapshot" => {
-            let args: LiveArgs = arguments(args)?;
-            let mut query = HashMap::new();
-            if let Some(series) = args.series {
-                query.insert("series".to_owned(), series);
-            }
-            routes::live_snapshot(state, Query(query)).await
-        }
-        _ => return Err("Unknown tool"),
-    };
-    Ok(match result {
-        Ok(Json(data)) => json!({"content": [{"type": "text", "text": data.to_string()}]}),
-        Err(error) => {
-            let text = match error {
-                ApiError::Storage(_) => {
-                    tracing::error!(%error, "MCP tool failed");
-                    "Database operation failed".to_owned()
-                }
-                _ => error.to_string(),
-            };
-            json!({"isError": true, "content": [{"type": "text", "text": text}]})
-        }
-    })
 }

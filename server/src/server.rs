@@ -48,8 +48,12 @@ pub fn router(state: AppState) -> Router {
         .route("/media/web.js", get(media::web_index))
         .route("/media-worker.js", get(media::worker));
 
+    let mcp = mcp::router(
+        state.clone(),
+        protected_router.clone().with_state(state.clone()),
+    );
     protected_router
-        .merge(mcp::router(state.clone()))
+        .merge(mcp)
         .merge(shell)
         .merge(public_routes)
         .fallback(routes::spa_fallback)
@@ -70,7 +74,7 @@ pub async fn serve(state: AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
