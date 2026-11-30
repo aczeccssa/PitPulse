@@ -130,7 +130,7 @@ async fn mcp_negotiates_and_returns_the_same_snapshot_as_rest() {
     authorize(&mut list, TOKEN);
     let tools = payload(send(&app, list).await).await["result"]["tools"].clone();
     let tools = tools.as_array().unwrap();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     assert!(
         tools
             .iter()
@@ -401,4 +401,53 @@ async fn mcp_manual_refresh_reaches_the_same_queue() {
     )
     .await;
     assert_eq!(rejected["result"]["_meta"]["pitpulse/rest"]["status"], 400);
+}
+
+#[tokio::test]
+async fn mcp_refresh_status_reads_a_manual_refresh_job() {
+    use pitpulse_server::api::refresh::{
+        DataRefreshEvent, RefreshRequest, RefreshStatus, RefreshTarget,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.database.path = dir.path().join("mcp.sqlite");
+    config.security.require_token = true;
+    config.security.token = Some(TOKEN.to_owned());
+    let db = Database::open(&config.database.path).await.unwrap();
+    db.migrate().await.unwrap();
+    let state = AppState::new(config, db);
+    let queue = state.refresh_queue.clone();
+    let (job_id, completion) = queue
+        .enqueue_manual(RefreshRequest {
+            season: 2026,
+            target: RefreshTarget::Calendar,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    let job = queue.next().await;
+    queue
+        .finish(
+            job,
+            DataRefreshEvent {
+                target: RefreshTarget::Calendar,
+                season: 2026,
+                session_id: None,
+                status: RefreshStatus::Completed,
+                updated_at: "2026-11-30T00:00:00Z".into(),
+                retry_after: None,
+            },
+        )
+        .await;
+    assert_eq!(completion.await.unwrap().status, RefreshStatus::Completed);
+    let app = server::router(state);
+    let result = call(&app, "refresh_status", json!({ "jobId": job_id })).await;
+    let body = rest_text(&result["result"]);
+    assert_eq!(body["jobId"], job_id.as_str());
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["updatedAt"], "2026-11-30T00:00:00Z");
+    assert_eq!(body["statusUrl"], format!("/api/v1/refresh/{job_id}"));
+    let missing = call(&app, "refresh_status", json!({ "jobId": "missing" })).await;
+    assert_eq!(missing["result"]["_meta"]["pitpulse/rest"]["status"], 404);
 }

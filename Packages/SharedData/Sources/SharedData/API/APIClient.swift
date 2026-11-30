@@ -81,10 +81,30 @@ public actor APIClient {
         request.httpBody = try JSONEncoder().encode(RefreshRequest(season: season, target: target, sessionId: sessionId))
         applyToken(token, to: &request)
         let (data, response) = try await data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode == 202 {
+            let job = try Self.decode(RefreshJobStatus.self, from: data)
+            return try await waitForRefresh(job, token: token)
+        }
         try validate(response: response, data: data)
         return try Self.decode(DataRefreshEvent.self, from: data)
     }
 
+    /// A slow refresh answers `202` with a job id; follow it so callers keep
+    /// receiving the terminal refresh event they already handle.
+    private func waitForRefresh(_ job: RefreshJobStatus, token: String?) async throws -> DataRefreshEvent {
+        var current = job
+        let deadline = Date().addingTimeInterval(60)
+        while !current.status.isTerminal {
+            guard Date() < deadline else { throw APIClientError.timeout }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            var request = try makeRequest(path: current.statusUrl, queryItems: [])
+            applyToken(token, to: &request)
+            let (data, response) = try await data(for: request)
+            try validate(response: response, data: data)
+            current = try Self.decode(RefreshJobStatus.self, from: data)
+        }
+        return current.event
+    }
 
     public func sessionAnalysis(sessionId: String, driverId: String, lap: Int?, token: String?) async throws -> APIEnvelope<SessionAnalysis> {
         try await envelope(SessionAnalysis.self, path: "/api/v1/sessions/\(sessionId)/drivers/\(driverId)/analysis",

@@ -103,6 +103,10 @@ pub fn build_router(state: AppState) -> Router<AppState> {
         .route("/api/v1/live/snapshot", get(live_snapshot))
         .route("/api/v1/live/stream", get(crate::api::sse::live_stream))
         .route("/api/v1/refresh", post(crate::api::refresh::refresh))
+        .route(
+            "/api/v1/refresh/{jobId}",
+            get(crate::api::refresh::refresh_status),
+        )
         .with_state(state)
 }
 
