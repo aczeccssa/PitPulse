@@ -468,11 +468,18 @@ impl RefreshQueue {
 
     pub async fn finish(&self, job: RefreshJob, event: DataRefreshEvent) -> bool {
         let running = self.state.lock().await.running.remove(&job.key);
+        // A manual request that merged into this job after `next()` handed it
+        // to the worker mints an id on the running entry, not on `job`; finish
+        // whichever id the job is actually registered under.
+        let job_id = job
+            .id
+            .clone()
+            .or_else(|| running.as_ref().and_then(|running| running.id.clone()));
         let (waiters, manual) = match running {
             Some(running) => (running.waiters, running.manual),
             None => (Vec::new(), job.manual),
         };
-        if let Some(id) = &job.id {
+        if let Some(id) = &job_id {
             self.jobs.lock().await.finished(id, &event);
         }
         for waiter in waiters {
@@ -609,6 +616,32 @@ mod tests {
         assert!(job.manual);
         queue.finish(job, event(RefreshTarget::Standings)).await;
         assert_eq!(completion.await.unwrap().status, RefreshStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn test_manual_refresh_merged_into_running_background_job_finishes_its_registry_entry() {
+        let queue = RefreshQueue::default();
+        queue
+            .enqueue_background(request(RefreshTarget::Calendar))
+            .await;
+        let job = queue.next().await;
+        assert!(job.id.is_none(), "background job carries no id");
+        let (job_id, completion) = queue
+            .enqueue_manual(request(RefreshTarget::Calendar))
+            .await
+            .unwrap();
+        assert_eq!(
+            queue.status(&job_id).await.unwrap().status,
+            RefreshStatus::InProgress
+        );
+        assert!(queue.finish(job, event(RefreshTarget::Calendar)).await);
+        assert_eq!(completion.await.unwrap().status, RefreshStatus::Completed);
+        let completed = queue.status(&job_id).await.expect("job is retained");
+        assert_eq!(completed.status, RefreshStatus::Completed);
+        assert_eq!(
+            completed.updated_at.as_deref(),
+            Some("2026-10-12T00:00:00Z")
+        );
     }
 
     #[tokio::test]
