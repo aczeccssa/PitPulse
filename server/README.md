@@ -36,6 +36,48 @@ F1_COMPANION_DATABASE_PATH=/tmp/pitpulse.sqlite \
 ```
 
 
+## MCP access
+
+Configure a native or server-side MCP client to use Streamable HTTP at `https://<pitpulse-host>/mcp`.
+With `F1_COMPANION_REQUIRE_TOKEN=true`, send `Authorization: Bearer <token>` on every MCP request.
+Use the same `F1_COMPANION_TOKEN` as the REST API. Keep the token in the client's secret configuration.
+Browser session cookies and query parameters do not authenticate MCP requests. The endpoint rejects browser `Origin` headers.
+With token enforcement disabled, MCP follows the same unauthenticated mode as the REST API. Enable token enforcement and HTTPS for public deployments.
+
+The endpoint accepts JSON-RPC over HTTP POST and returns JSON or an empty `202` for notifications.
+It does not create sessions or offer an SSE stream on `GET /mcp`.
+Use `tools/list` to discover the 16 tools below. Each grouped tool uses its
+`operation` argument to select a specific API capability. Scope is the 28
+versioned application endpoints under `/api/v1`.
+
+| Area | Tools and operations |
+| --- | --- |
+| Schedule | `get_calendar`, `get_next_meeting` |
+| Standings | `get_driver_standings`, `get_constructor_standings` |
+| Results and analysis | `get_session_results`, `get_season_results`, `get_analysis` (`session`, `season`) |
+| Engineering | `get_engineering` (`home`, `features`, `techUpdates`, `powerUnit`, `destructors`) |
+| Media | `get_media` (`seasons`, `manifest`, `driver`, `blob`) |
+| Circuit and weather | `get_track` (`config`, `geometry`, `weather`), `get_radar` (`frames`, `tile`) |
+| Live timing | `get_live_snapshot`, `get_live_events`, `get_team_radio` |
+| Operations | `get_service_status` (`health`, `seasonCache`), `refresh_data` |
+
+Call `get_analysis` with `operation: "session"`, the canonical calendar
+`sessionId`, and the result row's `driverId` to read laps, stints and pit
+stops. Pass `lap` to request a single lap's telemetry. `refresh_data` changes
+server state and accepts the same inputs as `POST /api/v1/refresh`.
+
+Parse `content[0].text` as JSON. JSON endpoints preserve the REST response
+body and metadata. `result._meta["pitpulse/rest"]` includes the HTTP status
+and response headers relevant to the payload. REST 4xx/5xx responses set
+`isError`. Binary operations return `mimeType`, `encoding: "base64"`, and
+`data` with the original bytes. Buffered responses are limited to 16 MiB.
+
+`get_live_events` opens a new read of the REST stream on each call, beginning
+with its current snapshot. It returns a batch of `{event, data}` records and
+an `endReason`. Set `maxEvents` (1–10, default 5) and `waitMs` (1–10000,
+default 1000) to bound the batch. A separate 4 MiB cap applies to SSE frames
+read during one call. The client should issue another call for later events.
+
 ## Canonical season storage
 
 See [season-data storage, migration, and rollback](season-data.md) for the Postgres reader and isolated publisher.

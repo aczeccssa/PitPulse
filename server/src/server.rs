@@ -4,7 +4,7 @@ use tokio::net::TcpListener;
 
 use crate::{
     api::{
-        media,
+        mcp, media,
         middleware::require_bearer_token,
         routes::{self, build_router},
         web_auth::issue_web_session,
@@ -48,7 +48,12 @@ pub fn router(state: AppState) -> Router {
         .route("/media/web.js", get(media::web_index))
         .route("/media-worker.js", get(media::worker));
 
+    let mcp = mcp::router(
+        state.clone(),
+        protected_router.clone().with_state(state.clone()),
+    );
     protected_router
+        .merge(mcp)
         .merge(shell)
         .merge(public_routes)
         .fallback(routes::spa_fallback)
