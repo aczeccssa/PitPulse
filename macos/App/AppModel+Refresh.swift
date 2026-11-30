@@ -74,14 +74,14 @@ extension AppModel {
     func handleDataRefresh(_ event: DataRefreshEvent) async {
         guard !isManualRefreshActive else { return }
         guard event.season == selectedSeason,
-              event.status != .inProgress else { return }
+              event.status.isTerminal else { return }
         if event.target == .results, event.sessionId != selectedResultSessionID { return }
         switch event.status {
         case .completed, .partial:
             await refreshPageData(target: event.target)
         case .failed, .rateLimited:
             setRefreshError(event, target: event.target)
-        case .inProgress:
+        case .queued, .inProgress:
             break
         }
     }
