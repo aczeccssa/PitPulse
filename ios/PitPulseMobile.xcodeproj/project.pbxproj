@@ -19,6 +19,7 @@
 		41FFE2BFBCEFE0B02EFFA257 /* MobileModel+Widgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1F6D0AAE896E56DC0EB281 /* MobileModel+Widgets.swift */; };
 		43AB4DF6BED37641EF9D6914 /* SharedComponents in Frameworks */ = {isa = PBXBuildFile; productRef = 8F74FCCEC7D7A4992565D30D /* SharedComponents */; };
 		497FBF29DF709207CACA4BA1 /* LiveActivityContentStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EE5F5E5E80554FF7F62AD10 /* LiveActivityContentStateTests.swift */; };
+		5E4A1B2C3D4E5F60718293A4 /* SeasonArchiveRefreshTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F5B2C3D4E5F60718293A4B5 /* SeasonArchiveRefreshTests.swift */; };
 		59F49EB073FBC8810B30469D /* MobileModel+Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 354F3EE211855AAC45563CCA /* MobileModel+Connection.swift */; };
 		5B83D711D5CDC16669DB360E /* IslandPhonePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 960BC3F408844F9A3C407731 /* IslandPhonePreview.swift */; };
 		607C8BD68FC83A9E5A28C3D9 /* SharedData in Frameworks */ = {isa = PBXBuildFile; productRef = 563CF994AC6474A9E6FF31F3 /* SharedData */; };
@@ -96,6 +97,7 @@
 		0BD6D321D88EA9EE2CFFC377 /* ServerConfigurationSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerConfigurationSheet.swift; sourceTree = "<group>"; };
 		1E197DC05A4BF7F5BE8BCA70 /* ResultsScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsScreen.swift; sourceTree = "<group>"; };
 		1EE5F5E5E80554FF7F62AD10 /* LiveActivityContentStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityContentStateTests.swift; sourceTree = "<group>"; };
+		6F5B2C3D4E5F60718293A4B5 /* SeasonArchiveRefreshTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SeasonArchiveRefreshTests.swift; sourceTree = "<group>"; };
 		2081D2CC5DEDA9295B0DCE74 /* ChampionshipScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChampionshipScreen.swift; sourceTree = "<group>"; };
 		217199C3F49DA2A709C847D7 /* PitPulseLiveActivity.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PitPulseLiveActivity.entitlements; sourceTree = "<group>"; };
 		22DD96034FE30742D4E1E116 /* PitPulseLiveActivity.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = PitPulseLiveActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -103,7 +105,7 @@
 		354F3EE211855AAC45563CCA /* MobileModel+Connection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileModel+Connection.swift"; sourceTree = "<group>"; };
 		3BD40D02449DAA64A7CD0B63 /* IslandOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IslandOverlay.swift; sourceTree = "<group>"; };
 		3D8824A9CCC4A13C0211EDB9 /* PreviewDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewDisplay.swift; sourceTree = "<group>"; };
-		3D9045A315AAF499904AA7C1 /* PitPulse.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = PitPulse.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		3D9045A315AAF499904AA7C1 /* PitPulse.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PitPulse.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		3F1F6D0AAE896E56DC0EB281 /* MobileModel+Widgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MobileModel+Widgets.swift"; sourceTree = "<group>"; };
 		41B7B2517E704FFA2E0ADE7C /* DriverAnalysisScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriverAnalysisScreen.swift; sourceTree = "<group>"; };
 		43C937FD9459FDEAABD65728 /* SharedComponents */ = {isa = PBXFileReference; lastKnownFileType = folder; name = SharedComponents; path = ../Packages/SharedComponents; sourceTree = SOURCE_ROOT; };
@@ -194,6 +196,7 @@
 			isa = PBXGroup;
 			children = (
 				1EE5F5E5E80554FF7F62AD10 /* LiveActivityContentStateTests.swift */,
+				6F5B2C3D4E5F60718293A4B5 /* SeasonArchiveRefreshTests.swift */,
 			);
 			path = PitPulseMobileTests;
 			sourceTree = "<group>";
@@ -473,7 +476,6 @@
 						ProvisioningStyle = Automatic;
 					};
 					B8BAB5A69642B06EA12DFA26 = {
-						DevelopmentTeam = 9RQST8G2LS;
 						ProvisioningStyle = Automatic;
 					};
 					C7A7616721B0170EA671E4E8 = {
@@ -580,6 +582,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				497FBF29DF709207CACA4BA1 /* LiveActivityContentStateTests.swift in Sources */,
+				5E4A1B2C3D4E5F60718293A4 /* SeasonArchiveRefreshTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -728,6 +731,7 @@
 				CODE_SIGN_ENTITLEMENTS = PitPulseMobile/PitPulseMobile.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 9RQST8G2LS;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PitPulseMobile/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Pit Pulse";
@@ -753,6 +757,7 @@
 				CODE_SIGN_ENTITLEMENTS = PitPulseMobile/PitPulseMobile.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 9RQST8G2LS;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = PitPulseMobile/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Pit Pulse";
