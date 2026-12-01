@@ -93,7 +93,10 @@ public actor APIClient {
     /// receiving the terminal refresh event they already handle.
     private func waitForRefresh(_ job: RefreshJobStatus, token: String?) async throws -> DataRefreshEvent {
         var current = job
-        let deadline = Date().addingTimeInterval(60)
+        // A season refresh can spend over a minute on provider retries; the
+        // request is no longer blocked, so keep polling well past that window
+        // instead of reporting a timeout while the job is still finishing.
+        let deadline = Date().addingTimeInterval(180)
         while !current.status.isTerminal {
             guard Date() < deadline else { throw APIClientError.timeout }
             try await Task.sleep(nanoseconds: 300_000_000)
