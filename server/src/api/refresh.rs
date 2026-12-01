@@ -66,10 +66,17 @@ pub async fn refresh(
     if state.database.uses_central_season_data() {
         #[cfg(unix)]
         if let Some(publisher) = &state.publisher {
-            return publisher
-                .refresh(&request)
-                .await
-                .map(|event| Json(event).into_response());
+            use crate::publisher_bridge::RefreshOutcome;
+            return match publisher.refresh(&request).await? {
+                RefreshOutcome::Completed(event) => {
+                    Ok((StatusCode::OK, Json(event)).into_response())
+                }
+                // The publisher is still working. Hand its job to the client
+                // instead of waiting here: the reader cannot outlive the
+                // reverse-proxy timeout, and its own status route proxies the
+                // job below.
+                RefreshOutcome::Accepted(job) => Ok(accepted(job)),
+            };
         }
         return Err(ApiError::RefreshUnavailable);
     }
@@ -104,12 +111,19 @@ pub async fn refresh_status(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
 ) -> Result<Json<RefreshJobStatus>, ApiError> {
-    state
-        .refresh_queue
-        .status(&job_id)
-        .await
-        .map(Json)
-        .ok_or(ApiError::NotFound)
+    if let Some(status) = state.refresh_queue.status(&job_id).await {
+        return Ok(Json(status));
+    }
+    // Central mode has no local refresh queue; the job lives in the publisher
+    // and the status URL the client was handed points back at this route.
+    #[cfg(unix)]
+    if state.database.uses_central_season_data()
+        && let Some(publisher) = &state.publisher
+        && let Some(status) = publisher.refresh_status(&job_id).await?
+    {
+        return Ok(Json(status));
+    }
+    Err(ApiError::NotFound)
 }
 
 fn accepted(status: RefreshJobStatus) -> Response {
