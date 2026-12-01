@@ -28,11 +28,23 @@ use crate::{
 };
 
 const ORIGIN: &str = "http://publisher";
-const REFRESH_TIMEOUT: Duration = Duration::from_secs(85);
-const REFRESH_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// The publisher answers its `202` handshake within 15 s. This upper bound only
+/// guards a wedged bridge and stays below the reverse-proxy timeout, so a stuck
+/// publisher can never turn a client request into an empty reply.
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const STATUS_TIMEOUT: Duration = Duration::from_millis(250);
+/// Proxied job-status reads are a single round trip: above the metadata probe,
+/// below the client's poll cadence.
+const JOB_STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 const EVENT_LIMIT: usize = 16 * 1024;
 const EVENT_HEARTBEAT: Duration = Duration::from_secs(5);
+
+/// A publisher refresh either finished inside the waiter window or handed back
+/// a pollable job that the reader must surface to its own client unchanged.
+pub(crate) enum RefreshOutcome {
+    Completed(DataRefreshEvent),
+    Accepted(RefreshJobStatus),
+}
 
 #[derive(Clone)]
 pub(crate) struct PublisherClient(reqwest::Client);
@@ -56,7 +68,7 @@ impl PublisherClient {
     pub(crate) async fn refresh(
         &self,
         request: &RefreshRequest,
-    ) -> Result<DataRefreshEvent, ApiError> {
+    ) -> Result<RefreshOutcome, ApiError> {
         let response = self
             .0
             .post(format!("{ORIGIN}/refresh"))
@@ -69,14 +81,13 @@ impl PublisherClient {
             StatusCode::OK => response
                 .json()
                 .await
+                .map(RefreshOutcome::Completed)
                 .map_err(|_| ApiError::RefreshUnavailable),
-            StatusCode::ACCEPTED => {
-                let job = response
-                    .json::<RefreshJobStatus>()
-                    .await
-                    .map_err(|_| ApiError::RefreshUnavailable)?;
-                self.wait_for_refresh(job).await
-            }
+            StatusCode::ACCEPTED => response
+                .json()
+                .await
+                .map(RefreshOutcome::Accepted)
+                .map_err(|_| ApiError::RefreshUnavailable),
             StatusCode::SERVICE_UNAVAILABLE => {
                 let error = response.json::<serde_json::Value>().await.ok();
                 if error
@@ -91,39 +102,31 @@ impl PublisherClient {
         }
     }
 
-    /// The publisher answers a slow refresh with `202` and a job id; follow the
-    /// job so the local caller still receives a terminal refresh event.
-    async fn wait_for_refresh(
+    /// Read a publisher job so the reader can serve `GET /api/v1/refresh/{id}`
+    /// for the `202` it handed to its own client.
+    pub(crate) async fn refresh_status(
         &self,
-        mut job: RefreshJobStatus,
-    ) -> Result<DataRefreshEvent, ApiError> {
-        let deadline = tokio::time::Instant::now() + REFRESH_TIMEOUT;
-        loop {
-            if job.status.is_terminal() {
-                return Ok(job.into_event());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(ApiError::RefreshUnavailable);
-            }
-            tokio::time::sleep(REFRESH_POLL_INTERVAL).await;
-            let mut url = reqwest::Url::parse(ORIGIN).expect("static publisher origin");
-            url.path_segments_mut()
-                .expect("publisher base URL")
-                .extend(["refresh", job.job_id.as_str()]);
-            let response = self
-                .0
-                .get(url)
-                .timeout(STATUS_TIMEOUT)
-                .send()
-                .await
-                .map_err(|_| ApiError::RefreshUnavailable)?;
-            if response.status() != StatusCode::OK {
-                return Err(ApiError::RefreshUnavailable);
-            }
-            job = response
+        job_id: &str,
+    ) -> Result<Option<RefreshJobStatus>, ApiError> {
+        let mut url = reqwest::Url::parse(ORIGIN).expect("static publisher origin");
+        url.path_segments_mut()
+            .expect("publisher base URL")
+            .extend(["refresh", job_id]);
+        let response = self
+            .0
+            .get(url)
+            .timeout(JOB_STATUS_TIMEOUT)
+            .send()
+            .await
+            .map_err(|_| ApiError::RefreshUnavailable)?;
+        match response.status() {
+            StatusCode::OK => response
                 .json()
                 .await
-                .map_err(|_| ApiError::RefreshUnavailable)?;
+                .map(Some)
+                .map_err(|_| ApiError::RefreshUnavailable),
+            StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(ApiError::RefreshUnavailable),
         }
     }
 
@@ -412,5 +415,116 @@ mod tests {
             request(&central_router, calendar_refresh()).await.0,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn central_refresh_proxies_the_publisher_job_to_the_client() {
+        use axum::response::IntoResponse;
+
+        let work = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(work.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = work.path().join("stub.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stub = Router::new()
+            .route(
+                "/refresh",
+                post(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "jobId": "job1",
+                            "target": "calendar",
+                            "season": 2024,
+                            "sessionId": null,
+                            "status": "inProgress",
+                            "updatedAt": null,
+                            "retryAfter": null,
+                            "statusUrl": "/api/v1/refresh/job1"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/refresh/{jobId}",
+                get(|path: RoutePath<String>| async move {
+                    if path.0 == "job1" {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "jobId": "job1",
+                                "target": "calendar",
+                                "season": 2024,
+                                "sessionId": null,
+                                "status": "completed",
+                                "updatedAt": "2026-12-01T00:00:00Z",
+                                "retryAfter": null,
+                                "statusUrl": "/api/v1/refresh/job1"
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                }),
+            );
+        let stub_loop = tokio::spawn(async move {
+            let _ = axum::serve(listener, stub).await;
+        });
+
+        let mut config = AppConfig::default();
+        config.providers.jolpica_enabled = false;
+        let db = Database::open(Path::new(":memory:")).await.unwrap();
+        db.migrate().await.unwrap();
+        let central = AppState::new(
+            config,
+            db.with_season_reader(
+                Postgres::new(
+                    "postgres://fixture@127.0.0.1:1/fixture?sslmode=disable",
+                    "pitpulse_fixture",
+                    true,
+                )
+                .unwrap(),
+            ),
+        )
+        .with_publisher_socket(&socket)
+        .unwrap();
+        let router = crate::server::router(central);
+
+        let response = router.clone().oneshot(calendar_refresh()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/api/v1/refresh/job1"
+        );
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["jobId"], "job1");
+        assert_eq!(body["status"], "inProgress");
+
+        let (status, body) = request(
+            &router,
+            Request::get("/api/v1/refresh/job1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "completed");
+
+        let (status, _) = request(
+            &router,
+            Request::get("/api/v1/refresh/missing")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        stub_loop.abort();
     }
 }
